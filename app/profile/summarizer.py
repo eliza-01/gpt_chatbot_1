@@ -6,7 +6,7 @@ from app.db.models import ParticipantProfile
 from app.db.repositories import Repository
 from app.gpt.client import GPTClient
 from app.gpt.prompts import PROFILE_ANALYSIS_SYSTEM_PROMPT, build_profile_analysis_prompt
-from app.profile.profile_service import apply_profile_deltas
+from app.profile.profile_service import apply_profile_deltas, profile_audit_value
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +43,7 @@ class ProfileSummarizer:
             chat_context=chat_context,
         )
         result = await self.gpt.analyze_profile(PROFILE_ANALYSIS_SYSTEM_PROMPT, prompt, reason=reason)
+        old_profile = profile_audit_value(profile)
         apply_profile_deltas(
             profile,
             summary=result.summary,
@@ -50,6 +51,20 @@ class ProfileSummarizer:
             confidence_delta=result.confidence_delta,
             preferences=result.preferences.clean_dict(),
             settings=self.settings,
+        )
+        repo.add_user_change(
+            chat_id=profile.chat_id,
+            user_id=profile.user_id,
+            entity_type="participant_profile",
+            entity_id=profile.id,
+            action="gpt_analysis_updated",
+            old_value=old_profile,
+            new_value=profile_audit_value(profile),
+            details={
+                "reason": reason,
+                "events_count": len(result.events),
+                "relation_updates_count": len(result.relation_updates),
+            },
         )
 
         for event in result.events:

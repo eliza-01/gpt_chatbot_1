@@ -17,6 +17,8 @@ def make_session_factory(settings: Settings) -> sessionmaker[Session]:
 
 
 def init_db(session_factory: sessionmaker[Session]) -> None:
+    import app.db.models  # noqa: F401
+
     engine = session_factory.kw["bind"]
     Base.metadata.create_all(engine)
 

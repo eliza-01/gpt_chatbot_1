@@ -74,6 +74,19 @@ def apply_profile_deltas(
     profile.last_analyzed_at = datetime.utcnow()
 
 
+def profile_audit_value(profile: ParticipantProfile) -> dict[str, object]:
+    ensure_profile_defaults(profile)
+    return {
+        "summary": profile.summary,
+        "traits": profile.traits,
+        "confidence": profile.confidence,
+        "preferences": profile.preferences,
+        "counters": profile.counters,
+        "messages_since_last_analysis": profile.messages_since_last_analysis,
+        "last_analyzed_at": profile.last_analyzed_at.isoformat() if profile.last_analyzed_at else None,
+    }
+
+
 def profile_short_text(profile: ParticipantProfile, fallback_name: str) -> str:
     ensure_profile_defaults(profile)
     if profile.summary:

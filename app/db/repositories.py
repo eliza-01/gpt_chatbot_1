@@ -5,7 +5,16 @@ from sqlalchemy import Select, delete, func, select, update
 from sqlalchemy.orm import Session
 
 from app.config import Settings
-from app.db.models import BotState, Chat, Message, ParticipantProfile, ParticipantRelation, ProfileEvent, User
+from app.db.models import (
+    BotState,
+    Chat,
+    Message,
+    ParticipantProfile,
+    ParticipantRelation,
+    ProfileEvent,
+    User,
+    UserChangeHistory,
+)
 from app.profile.profile_service import ensure_profile_defaults
 from app.profile.rules import default_confidence, default_counters, default_preferences, default_traits
 from app.utils.text import clamp
@@ -15,6 +24,33 @@ class Repository:
     def __init__(self, session: Session, settings: Settings):
         self.session = session
         self.settings = settings
+
+    def add_user_change(
+        self,
+        *,
+        chat_id: int | None,
+        user_id: int | None,
+        target_user_id: int | None = None,
+        entity_type: str,
+        entity_id: int | None = None,
+        action: str,
+        old_value: dict[str, Any] | None = None,
+        new_value: dict[str, Any] | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> UserChangeHistory:
+        change = UserChangeHistory(
+            chat_id=chat_id,
+            user_id=user_id,
+            target_user_id=target_user_id,
+            entity_type=entity_type,
+            entity_id=entity_id,
+            action=action,
+            old_value=old_value,
+            new_value=new_value,
+            details=details or {},
+        )
+        self.session.add(change)
+        return change
 
     def upsert_chat(self, telegram_chat_id: int, title: str | None, is_allowed: bool) -> Chat:
         chat = self.session.scalar(select(Chat).where(Chat.telegram_chat_id == telegram_chat_id))
@@ -32,6 +68,7 @@ class Repository:
         self,
         telegram_user_id: int,
         *,
+        chat_id: int | None = None,
         username: str | None,
         first_name: str | None,
         last_name: str | None,
@@ -42,11 +79,41 @@ class Repository:
             user = User(telegram_user_id=telegram_user_id)
             self.session.add(user)
             self.session.flush()
+            self.add_user_change(
+                chat_id=chat_id,
+                user_id=user.id,
+                entity_type="user",
+                entity_id=user.id,
+                action="created",
+                new_value={"telegram_user_id": telegram_user_id},
+            )
+        old_value = {
+            "username": user.username,
+            "first_name": user.first_name,
+            "last_name": user.last_name,
+            "is_ignored": user.is_ignored,
+        }
         user.username = username if self.settings.store_usernames else None
         user.first_name = first_name if self.settings.store_first_last_names else None
         user.last_name = last_name if self.settings.store_first_last_names else None
         user.is_ignored = is_ignored
         user.updated_at = datetime.utcnow()
+        new_value = {
+            "username": user.username,
+            "first_name": user.first_name,
+            "last_name": user.last_name,
+            "is_ignored": user.is_ignored,
+        }
+        if old_value != new_value:
+            self.add_user_change(
+                chat_id=chat_id,
+                user_id=user.id,
+                entity_type="user",
+                entity_id=user.id,
+                action="updated",
+                old_value=old_value,
+                new_value=new_value,
+            )
         return user
 
     def get_user_by_telegram_id(self, telegram_user_id: int) -> User | None:
@@ -74,6 +141,19 @@ class Repository:
             )
             self.session.add(profile)
             self.session.flush()
+            self.add_user_change(
+                chat_id=chat_id,
+                user_id=user_id,
+                entity_type="participant_profile",
+                entity_id=profile.id,
+                action="created",
+                new_value={
+                    "traits": profile.traits,
+                    "confidence": profile.confidence,
+                    "preferences": profile.preferences,
+                    "counters": profile.counters,
+                },
+            )
         ensure_profile_defaults(profile)
         return profile
 
@@ -114,6 +194,21 @@ class Repository:
         )
         self.session.add(message)
         self.session.flush()
+        self.add_user_change(
+            chat_id=chat_id,
+            user_id=user_id,
+            entity_type="message",
+            entity_id=message.id,
+            action="saved",
+            new_value={
+                "telegram_message_id": telegram_message_id,
+                "message_type": message_type,
+                "has_mention": has_mention,
+                "has_command": has_command,
+                "rule_flags": rule_flags,
+                "rule_scores": rule_scores,
+            },
+        )
         return message
 
     def add_event(
@@ -139,6 +234,22 @@ class Repository:
             source_message_id=source_message_id,
         )
         self.session.add(event)
+        self.session.flush()
+        self.add_user_change(
+            chat_id=chat_id,
+            user_id=user_id,
+            target_user_id=target_user_id,
+            entity_type="profile_event",
+            entity_id=event.id,
+            action="created",
+            new_value={
+                "event_type": event_type,
+                "severity": event.severity,
+                "confidence": event.confidence,
+                "description": event.description,
+                "source_message_id": source_message_id,
+            },
+        )
         return event
 
     def update_relation(
@@ -163,6 +274,16 @@ class Repository:
             relation = ParticipantRelation(chat_id=chat_id, from_user_id=from_user_id, to_user_id=to_user_id)
             self.session.add(relation)
             self.session.flush()
+            old_value = None
+            action = "created"
+        else:
+            old_value = {
+                "tension": relation.tension,
+                "friendliness": relation.friendliness,
+                "trust": relation.trust,
+                "last_events": relation.last_events,
+            }
+            action = "updated"
         relation.tension = clamp(relation.tension + tension_delta, -1.0, 1.0)
         relation.friendliness = clamp(relation.friendliness + friendliness_delta, -1.0, 1.0)
         relation.trust = clamp(relation.trust + trust_delta, -1.0, 1.0)
@@ -170,6 +291,27 @@ class Repository:
         events.append({"at": datetime.utcnow().isoformat(), "description": event_description[:200]})
         relation.last_events = events[-self.settings.profile_max_recent_events :]
         relation.updated_at = datetime.utcnow()
+        self.add_user_change(
+            chat_id=chat_id,
+            user_id=from_user_id,
+            target_user_id=to_user_id,
+            entity_type="participant_relation",
+            entity_id=relation.id,
+            action=action,
+            old_value=old_value,
+            new_value={
+                "tension": relation.tension,
+                "friendliness": relation.friendliness,
+                "trust": relation.trust,
+                "last_events": relation.last_events,
+            },
+            details={
+                "tension_delta": tension_delta,
+                "friendliness_delta": friendliness_delta,
+                "trust_delta": trust_delta,
+                "event_description": event_description,
+            },
+        )
         return relation
 
     def get_relation_rows(self, chat_id: int, from_user_id: int) -> list[ParticipantRelation]:

@@ -14,7 +14,12 @@ from app.db.repositories import Repository
 from app.gpt.client import GPTClient
 from app.gpt.prompts import build_reply_messages
 from app.profile.analyzer import RuleBasedAnalyzer
-from app.profile.profile_service import apply_trait_observations, ensure_profile_defaults, profile_short_text
+from app.profile.profile_service import (
+    apply_trait_observations,
+    ensure_profile_defaults,
+    profile_audit_value,
+    profile_short_text,
+)
 from app.profile.summarizer import ProfileSummarizer
 from app.utils.text import normalize_text
 
@@ -95,16 +100,7 @@ def _resolve_target_profile(repo: Repository, chat_db_id: int, token: str | None
 
 
 def _profile_payload(profile: ParticipantProfile) -> dict[str, Any]:
-    ensure_profile_defaults(profile)
-    return {
-        "summary": profile.summary,
-        "traits": profile.traits,
-        "confidence": profile.confidence,
-        "preferences": profile.preferences,
-        "counters": profile.counters,
-        "messages_since_last_analysis": profile.messages_since_last_analysis,
-        "last_analyzed_at": profile.last_analyzed_at.isoformat() if profile.last_analyzed_at else None,
-    }
+    return profile_audit_value(profile)
 
 
 async def _prepare_message_state(
@@ -122,6 +118,7 @@ async def _prepare_message_state(
     )
     db_user = repo.upsert_user(
         user.id,
+        chat_id=chat.id,
         username=user.username,
         first_name=user.first_name,
         last_name=user.last_name,
@@ -148,6 +145,7 @@ async def _prepare_message_state(
         rule_scores=analysis.scores,
     )
     profile = repo.get_profile(chat.id, db_user.id)
+    old_profile = profile_audit_value(profile)
     counters = dict(profile.counters)
     for key, amount in analysis.counter_increments.items():
         counters[key] = int(counters.get(key, 0)) + amount
@@ -165,6 +163,23 @@ async def _prepare_message_state(
         observation_weight=settings.profile_observation_weight,
         confidence_step=settings.profile_confidence_step,
     )
+    new_profile = profile_audit_value(profile)
+    if old_profile != new_profile:
+        repo.add_user_change(
+            chat_id=chat.id,
+            user_id=db_user.id,
+            entity_type="participant_profile",
+            entity_id=profile.id,
+            action="rule_based_updated",
+            old_value=old_profile,
+            new_value=new_profile,
+            details={
+                "source_message_db_id": saved.id,
+                "telegram_message_id": message.message_id,
+                "rule_flags": analysis.flags,
+                "rule_scores": analysis.scores,
+            },
+        )
     for event in analysis.events:
         repo.add_event(
             chat_id=chat.id,
@@ -213,6 +228,7 @@ async def user_admin_commands(message: Message, settings: Settings, repo: Reposi
         payload = escape(json.dumps(_profile_payload(profile), ensure_ascii=False, indent=2))
         await message.answer(f"<pre>{payload}</pre>")
     elif command == "/reset_profile":
+        old_profile = profile_audit_value(profile)
         profile.summary = ""
         profile.traits = {}
         profile.confidence = {}
@@ -221,6 +237,16 @@ async def user_admin_commands(message: Message, settings: Settings, repo: Reposi
         profile.messages_since_last_analysis = 0
         profile.last_analyzed_at = None
         ensure_profile_defaults(profile)
+        repo.add_user_change(
+            chat_id=chat.id,
+            user_id=profile.user_id,
+            entity_type="participant_profile",
+            entity_id=profile.id,
+            action="admin_reset",
+            old_value=old_profile,
+            new_value=profile_audit_value(profile),
+            details={"admin_telegram_user_id": message.from_user.id if message.from_user else None},
+        )
         await message.answer("Профиль сброшен.")
     elif command == "/relations":
         rows = repo.get_relation_rows(chat.id, profile.user_id)
