@@ -1,0 +1,576 @@
+Ты CLI-агент-разработчик. Работай в текущем репозитории как senior Python backend developer.
+
+ЗАДАЧА:
+Нужно создать Telegram-бота для группового диалога через GPT API.
+Бот должен работать в разрешенных Telegram-группах, вести диалог с участниками и постепенно формировать для каждого участника компактный "диалоговый профиль", чтобы индивидуально подбирать стиль ответа.
+
+ВАЖНО:
+Не нужно определять "психотип", "диагноз", "характер" в бытовом смысле.
+Нужно собирать только рабочий диалоговый профиль: как с человеком лучше общаться в рамках чата.
+Не использовать ярлыки вроде "токсичный", "нарцисс", "манипулятор".
+Использовать нейтральные числовые параметры и короткие события.
+
+СТЕК:
+- Python 3.11+
+- aiogram 3.x для Telegram Bot API
+- openai official Python SDK
+- SQLite по умолчанию
+- SQLAlchemy 2.x
+- Alembic для миграций, если это не усложнит проект
+- Pydantic Settings для env-конфига
+- python-dotenv
+- logging через стандартный logging
+- pytest для базовых тестов
+
+Если проект уже имеет структуру — аккуратно встроиться в нее.
+Если проекта нет — создать понятную структуру с модулями.
+
+ПРЕДЛАГАЕМАЯ СТРУКТУРА:
+app/
+  main.py
+  config.py
+  bot/
+    handlers.py
+    filters.py
+    middleware.py
+  gpt/
+    client.py
+    prompts.py
+    schemas.py
+  profile/
+    analyzer.py
+    profile_service.py
+    rules.py
+    summarizer.py
+  db/
+    base.py
+    session.py
+    models.py
+    repositories.py
+  utils/
+    logging.py
+    text.py
+.env.example
+requirements.txt
+README.md
+
+ОСНОВНАЯ ЛОГИКА:
+1. Бот принимает сообщения только из разрешенных групп.
+2. Бот игнорирует пользователей из списка IGNORED_USER_IDS.
+3. Бот не отвечает на каждое сообщение, если не включен режим ALWAYS_REPLY.
+4. Бот отвечает, если:
+   - его упомянули;
+   - ответили на его сообщение;
+   - сообщение начинается с BOT_TRIGGER_PREFIX;
+   - включен ALWAYS_REPLY;
+   - произошел конфликтный триггер и ENABLE_CONFLICT_ASSISTANT=true.
+5. Все входящие сообщения сохраняются в БД в компактном виде.
+6. Для каждого участника создается и обновляется диалоговый профиль.
+7. Обновление профиля должно быть дешевым:
+   - на каждом сообщении работает быстрый rule-based анализ без GPT;
+   - GPT-анализ профиля вызывается только по интервалу или при важных триггерах.
+8. Для группы до 10 участников решение должно быть легким и не ресурсозатратным.
+
+ENV:
+Создать .env.example со всеми переменными.
+
+Обязательные переменные:
+
+# Telegram
+TELEGRAM_BOT_TOKEN=
+TELEGRAM_ALLOWED_CHAT_IDS=-1001234567890,-1009876543210
+TELEGRAM_IGNORED_USER_IDS=111111111,222222222
+TELEGRAM_ADMIN_USER_IDS=333333333
+BOT_TRIGGER_PREFIX=!
+BOT_USERNAME=
+ALWAYS_REPLY=false
+ENABLE_PRIVATE_MESSAGES=false
+
+# OpenAI
+OPENAI_API_KEY=
+OPENAI_BASE_URL=
+OPENAI_MODEL=gpt-4.1-mini
+OPENAI_PROFILE_MODEL=gpt-4.1-mini
+OPENAI_TEMPERATURE=0.7
+OPENAI_MAX_OUTPUT_TOKENS=700
+OPENAI_PROFILE_TEMPERATURE=0.2
+OPENAI_PROFILE_MAX_OUTPUT_TOKENS=500
+OPENAI_TIMEOUT_SECONDS=30
+
+# GPT behavior
+SYSTEM_BOT_NAME=DialogBot
+BOT_PERSONA=Ты дружелюбный, спокойный и полезный помощник в групповом Telegram-чате. Отвечай естественно, кратко и по делу.
+BOT_LANGUAGE=ru
+MAX_CONTEXT_MESSAGES=30
+MAX_CONTEXT_CHARS=12000
+INCLUDE_USER_PROFILES_IN_PROMPT=true
+INCLUDE_RELATION_PROFILES_IN_PROMPT=true
+REPLY_COOLDOWN_SECONDS=5
+USER_REPLY_COOLDOWN_SECONDS=15
+
+# Profile learning interval
+PROFILE_LEARNING_ENABLED=true
+
+# Режим интервала:
+# global = анализ профилей после N новых сообщений в чате от любых людей
+# per_user = анализ конкретного пользователя после N его новых сообщений
+# hybrid = оба режима одновременно
+PROFILE_LEARNING_INTERVAL_MODE=hybrid
+
+# Каждые N сообщений в чате от любых участников
+PROFILE_LEARNING_GLOBAL_MESSAGE_INTERVAL=10
+
+# Каждые N новых сообщений конкретного участника
+PROFILE_LEARNING_PER_USER_MESSAGE_INTERVAL=5
+
+# Минимум сообщений перед первым GPT-анализом профиля
+PROFILE_MIN_MESSAGES_BEFORE_ANALYSIS=5
+
+# Не анализировать одного и того же пользователя чаще, чем раз в N секунд
+PROFILE_ANALYSIS_COOLDOWN_SECONDS=300
+
+# Сколько последних сообщений пользователя брать для GPT-анализа
+PROFILE_ANALYSIS_USER_MESSAGE_LIMIT=20
+
+# Сколько последних сообщений всего чата брать для контекста анализа
+PROFILE_ANALYSIS_CHAT_CONTEXT_LIMIT=40
+
+# Rule-based profile weights
+PROFILE_DECAY_FACTOR=0.85
+PROFILE_OBSERVATION_WEIGHT=0.15
+PROFILE_CONFIDENCE_STEP=0.08
+PROFILE_MAX_RECENT_EVENTS=10
+PROFILE_MAX_SUMMARY_CHARS=1200
+
+# Conflict detection
+ENABLE_CONFLICT_DETECTION=true
+CONFLICT_TRIGGER_SCORE=0.65
+CONFLICT_RECENT_WINDOW_MESSAGES=15
+CONFLICT_ANALYSIS_COOLDOWN_SECONDS=180
+CONFLICT_ASSISTANT_SOFT_REPLY=true
+
+# Storage
+DATABASE_URL=sqlite:///./bot.db
+SAVE_RAW_MESSAGES=true
+RAW_MESSAGE_RETENTION_DAYS=30
+PROFILE_EVENT_RETENTION_DAYS=90
+
+# Privacy / safety
+ANONYMIZE_PROFILE_PROMPTS=false
+STORE_USERNAMES=true
+STORE_FIRST_LAST_NAMES=true
+ALLOW_PROFILE_EXPORT_FOR_ADMINS=true
+
+# Logs
+LOG_LEVEL=INFO
+LOG_FILE=logs/bot.log
+
+БАЗА ДАННЫХ:
+Создать таблицы:
+
+1. chats
+- id
+- telegram_chat_id
+- title
+- is_allowed
+- created_at
+- updated_at
+
+2. users
+- id
+- telegram_user_id
+- username
+- first_name
+- last_name
+- is_ignored
+- created_at
+- updated_at
+
+3. messages
+- id
+- telegram_message_id
+- chat_id
+- user_id
+- reply_to_message_id nullable
+- text
+- normalized_text
+- message_type
+- created_at
+- has_mention
+- has_command
+- rule_flags JSON
+- rule_scores JSON
+
+4. participant_profiles
+- id
+- chat_id
+- user_id
+- summary TEXT
+- traits JSON
+- confidence JSON
+- preferences JSON
+- counters JSON
+- messages_since_last_analysis
+- last_analyzed_at
+- created_at
+- updated_at
+
+5. profile_events
+- id
+- chat_id
+- user_id
+- target_user_id nullable
+- event_type
+- severity float
+- confidence float
+- description
+- source_message_id nullable
+- created_at
+
+6. participant_relations
+- id
+- chat_id
+- from_user_id
+- to_user_id
+- tension float
+- friendliness float
+- trust float
+- last_events JSON
+- created_at
+- updated_at
+
+7. bot_state
+- id
+- chat_id
+- key
+- value JSON
+- updated_at
+
+ДИАЛОГОВЫЙ ПРОФИЛЬ:
+Для каждого участника хранить traits со значениями от -1.0 до 1.0.
+
+Использовать такие поля:
+
+traits:
+- politeness
+- warmth
+- directness
+- emotional_intensity
+- cooperativeness
+- conflict_tendency
+- engagement
+- humor_tendency
+
+confidence:
+- для каждого trait отдельное значение от 0.0 до 1.0
+
+preferences:
+- prefers_short_answers boolean/null
+- prefers_detailed_answers boolean/null
+- tolerates_humor boolean/null
+- needs_soft_tone boolean/null
+- reacts_badly_to_pressure boolean/null
+- likes_direct_answers boolean/null
+
+counters:
+- total_messages
+- questions_count
+- thanks_count
+- apology_count
+- insult_count
+- supportive_count
+- conflict_count
+- bot_mentions_count
+
+summary:
+Короткое текстовое резюме не больше PROFILE_MAX_SUMMARY_CHARS.
+Пример:
+"Пишет коротко и прямо, обычно без лишней вежливости. Нормально реагирует на юмор, но в споре лучше отвечать мягко и без сарказма."
+
+НЕ писать:
+"агрессивный человек", "токсичный", "плохой характер".
+
+СОБЫТИЯ ПРОФИЛЯ:
+Фиксировать только значимые события.
+
+event_type:
+- targeted_insult
+- rude_reply
+- sarcasm_targeted
+- public_disagreement
+- supportive_reply
+- apology
+- gratitude
+- ignores_question
+- requests_brief_answer
+- requests_detailed_answer
+- uses_humor
+- escalates_conflict
+- deescalates_conflict
+- direct_command
+- positive_feedback
+- negative_feedback
+
+Каждое событие должно иметь:
+- severity от 0.0 до 1.0
+- confidence от 0.0 до 1.0
+- короткое description на русском
+- target_user_id, если событие направлено на конкретного участника
+
+RULE-BASED АНАЛИЗ:
+Сделать быстрый анализ без GPT на каждое сообщение.
+
+Проверять:
+- мат / грубые слова через простой словарь
+- благодарность: спасибо, благодарю, спс
+- извинение: извини, сорри, прости
+- приветствие
+- вопросительные знаки
+- CAPS LOCK
+- много !!! или ???
+- обращение к другому пользователю
+- ответ на сообщение другого пользователя
+- короткие команды: "сделай", "ответь", "замолчи", "хватит"
+- просьбы коротко: "кратко", "коротко", "без воды"
+- просьбы подробно: "подробнее", "объясни", "распиши"
+
+На основе этого обновлять:
+- counters
+- traits
+- confidence
+- profile_events
+- participant_relations
+
+Обновление traits делать плавно:
+new_value = old_value * PROFILE_DECAY_FACTOR + observation * PROFILE_OBSERVATION_WEIGHT
+
+Не позволять значениям выходить за диапазон [-1.0, 1.0].
+confidence увеличивать постепенно, но не выше 1.0.
+
+GPT-АНАЛИЗ ПРОФИЛЯ:
+Создать отдельный сервис profile/summarizer.py.
+Он вызывается только если PROFILE_LEARNING_ENABLED=true и выполнены условия интервала.
+
+Режимы:
+1. global:
+   После PROFILE_LEARNING_GLOBAL_MESSAGE_INTERVAL новых сообщений в чате выбрать участников, по которым есть новые данные, и обновить их профили.
+2. per_user:
+   После PROFILE_LEARNING_PER_USER_MESSAGE_INTERVAL новых сообщений конкретного пользователя обновить его профиль.
+3. hybrid:
+   Использовать оба режима.
+
+Также вызвать GPT-анализ при конфликте, если:
+- ENABLE_CONFLICT_DETECTION=true
+- rule-based conflict score >= CONFLICT_TRIGGER_SCORE
+- cooldown прошел
+
+GPT должен возвращать строго JSON.
+Сделать Pydantic-схему ответа:
+
+{
+  "summary": "string",
+  "traits_delta": {
+    "politeness": 0.0,
+    "warmth": 0.0,
+    "directness": 0.0,
+    "emotional_intensity": 0.0,
+    "cooperativeness": 0.0,
+    "conflict_tendency": 0.0,
+    "engagement": 0.0,
+    "humor_tendency": 0.0
+  },
+  "confidence_delta": {
+    "politeness": 0.0,
+    "warmth": 0.0,
+    "directness": 0.0,
+    "emotional_intensity": 0.0,
+    "cooperativeness": 0.0,
+    "conflict_tendency": 0.0,
+    "engagement": 0.0,
+    "humor_tendency": 0.0
+  },
+  "preferences": {
+    "prefers_short_answers": null,
+    "prefers_detailed_answers": null,
+    "tolerates_humor": null,
+    "needs_soft_tone": null,
+    "reacts_badly_to_pressure": null,
+    "likes_direct_answers": null
+  },
+  "events": [
+    {
+      "event_type": "string",
+      "target_user_telegram_id": null,
+      "severity": 0.0,
+      "confidence": 0.0,
+      "description": "string"
+    }
+  ],
+  "relation_updates": [
+    {
+      "target_user_telegram_id": 123,
+      "tension_delta": 0.0,
+      "friendliness_delta": 0.0,
+      "trust_delta": 0.0,
+      "event_description": "string"
+    }
+  ]
+}
+
+Ограничения:
+- traits_delta от -0.3 до 0.3
+- confidence_delta от 0.0 до 0.2
+- severity от 0.0 до 1.0
+- confidence от 0.0 до 1.0
+
+ПРОМПТ ДЛЯ GPT-АНАЛИЗА ПРОФИЛЯ:
+Создать отдельный prompt в gpt/prompts.py.
+
+Смысл:
+"Ты анализируешь не личность человека, а его стиль общения в конкретном Telegram-чате. Не ставь диагнозы, не используй оскорбительные ярлыки. Верни только JSON по схеме. Учитывай только наблюдаемое поведение. Не делай выводов по одному сообщению, если нет явного события. Если данных мало — меняй confidence минимально."
+
+ОТВЕТЫ БОТА В ЧАТЕ:
+При генерации ответа бота использовать:
+- системный persona из BOT_PERSONA
+- последние MAX_CONTEXT_MESSAGES сообщений
+- краткий профиль участников, если INCLUDE_USER_PROFILES_IN_PROMPT=true
+- отношения между участниками, если INCLUDE_RELATION_PROFILES_IN_PROMPT=true
+
+Формат профиля в prompt должен быть коротким:
+Participant profiles:
+- user_123: пишет прямо, предпочитает короткие ответы, в споре лучше мягкий тон
+- user_456: дружелюбный стиль, часто шутит, нормально воспринимает подробные ответы
+
+Не вставлять большие JSON-профили в основной prompt ответа.
+Не вставлять сырую длинную историю профиля.
+Не раскрывать участникам внутренние оценки, если они прямо не запрошены админом.
+
+АДМИН-КОМАНДЫ:
+Реализовать команды только для TELEGRAM_ADMIN_USER_IDS:
+
+/profile @user
+Показать краткий профиль пользователя в текущем чате.
+
+/profiles
+Показать краткие профили всех участников текущего чата.
+
+/profile_json @user
+Показать JSON профиля пользователя.
+
+/reset_profile @user
+Сбросить профиль пользователя в текущем чате.
+
+/relations @user
+Показать отношения пользователя с другими участниками.
+
+/bot_stats
+Показать статистику:
+- сколько сообщений обработано
+- сколько GPT-вызовов сделано
+- когда был последний анализ профилей
+- сколько участников в чате
+
+/non_admin_profile_access
+Не давать обычным пользователям читать профили других участников.
+
+БЕЗОПАСНОСТЬ И ПРИВАТНОСТЬ:
+1. Бот должен работать только в TELEGRAM_ALLOWED_CHAT_IDS.
+2. Игнорировать TELEGRAM_IGNORED_USER_IDS.
+3. Не писать в личные сообщения, если ENABLE_PRIVATE_MESSAGES=false.
+4. Не раскрывать скрытые профили обычным участникам.
+5. Не хранить лишние данные сверх необходимого.
+6. Учитывать RAW_MESSAGE_RETENTION_DAYS.
+7. Не использовать профили для оскорблений, манипуляций или давления.
+8. Внутренние оценки использовать только для подбора стиля ответа.
+
+КОНФЛИКТЫ:
+Если конфликтный score высокий:
+- бот должен отвечать мягче;
+- не принимать сторону без явных данных;
+- не усиливать конфликт;
+- предлагать переформулировать;
+- избегать сарказма;
+- при необходимости отвечать:
+  "Давайте без перехода на личности. Лучше уточним суть вопроса."
+
+ОБРАБОТКА СТОИМОСТИ:
+GPT не должен вызываться на каждое сообщение.
+Нужны счетчики GPT-вызовов.
+Логировать причину каждого GPT-вызова:
+- direct_reply
+- mention
+- profile_global_interval
+- profile_per_user_interval
+- conflict_analysis
+- admin_command
+
+ФАЙЛ .env.example:
+Создать полный .env.example со всеми переменными и комментариями.
+
+README.md:
+Добавить инструкцию:
+1. Как создать venv.
+2. Как установить зависимости.
+3. Как заполнить .env.
+4. Как запустить бота.
+5. Как узнать chat_id группы.
+6. Как добавить группу в TELEGRAM_ALLOWED_CHAT_IDS.
+7. Какие есть админ-команды.
+8. Как работает PROFILE_LEARNING_INTERVAL_MODE.
+
+ТРЕБОВАНИЯ К КОДУ:
+- Полный рабочий код без заглушек.
+- Не оставлять TODO вместо реализации.
+- Код должен запускаться командой:
+  python -m app.main
+- Добавить requirements.txt.
+- Добавить базовые тесты для:
+  - парсинга env-массивов
+  - rule-based анализа
+  - обновления traits с decay
+  - проверки allowed chat
+  - проверки ignored users
+
+ПРИМЕР ПОВЕДЕНИЯ:
+Если пользователь A пишет:
+"спасибо, коротко объясни"
+То:
+- thanks_count +1
+- prefers_short_answers = true
+- politeness немного растет
+- bot в будущем отвечает этому пользователю короче
+
+Если пользователь B пишет:
+"да ты вообще ничего не понимаешь"
+То:
+- emotional_intensity растет
+- politeness падает
+- conflict_tendency немного растет
+- если это ответ конкретному пользователю, обновляется relation tension
+
+Если потом B пишет:
+"ладно, сорри, я резко сказал"
+То:
+- apology_count +1
+- deescalates_conflict event
+- conflict_tendency может немного снизиться
+- summary должен учитывать, что человек может смягчать тон
+
+КРИТЕРИИ ГОТОВНОСТИ:
+1. Бот запускается без ошибок.
+2. .env.example создан. Каждая переменная описана.
+3. Бот отвечает в разрешенной группе.
+4. Бот игнорирует запрещенных пользователей.
+5. Сообщения сохраняются в SQLite.
+6. Профили создаются автоматически.
+7. Rule-based анализ работает на каждом сообщении.
+8. GPT-анализ профиля запускается по выбранному интервалу.
+9. Режимы global/per_user/hybrid работают.
+10. Админ-команды работают.
+11. README содержит понятную инструкцию.
+12. В коде нет пустых заглушек и незавершенных TODO.
+
+Сначала изучи текущую структуру проекта.
+Потом реализуй изменения.
+Если нужно выбрать между простым и сложным решением — выбирай простое, но расширяемое.
+После реализации выведи список созданных/измененных файлов и команды запуска.
